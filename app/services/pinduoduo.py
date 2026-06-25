@@ -1,5 +1,8 @@
 """拼多多开放平台 API 与 Webhook 解析。"""
 
+import hashlib
+import hmac
+import re
 from typing import Any, Optional
 
 from app.config import Settings, get_settings
@@ -7,6 +10,8 @@ from app.services.taobao import extract_license_key
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
 
 class PinduoduoWebhookParser:
@@ -16,20 +21,37 @@ class PinduoduoWebhookParser:
         self.settings = settings or get_settings()
 
     def verify_signature(self, body: bytes, sign: str) -> bool:
-        """验证拼多多 Webhook 签名（占位实现，需按官方文档调整）。"""
-        # 拼多多签名规则较复杂，通常需要 app_secret + 参数排序后 MD5
-        # 此处预留接口，实际接入时按开放平台文档实现
-        logger.warning("pinduoduo_signature_verification_not_implemented")
-        return bool(self.settings.pinduoduo_client_secret)
+        """验证拼多多 Webhook 签名。
+
+        签名算法：md5(client_id + body + client_secret)
+        参考：https://open.pinduoduo.com/application/document/browse?idStr=xxx
+        """
+        secret = self.settings.pinduoduo_client_secret
+        client_id = self.settings.pinduoduo_client_id
+        if not secret or not client_id:
+            logger.warning("pinduoduo_credentials_not_configured")
+            return False
+
+        expected = hashlib.md5(
+            f"{client_id}{body.decode()}{secret}".encode()
+        ).hexdigest()
+        return hmac.compare_digest(sign, expected)
 
     def parse(self, payload: dict[str, Any]) -> dict[str, Any]:
         """解析拼多多订单 Webhook 数据。"""
+        buyer_message = payload.get("buyer_message", "")
+        buyer_email = payload.get("buyer_email")
+        if not buyer_email:
+            match = EMAIL_PATTERN.search(buyer_message)
+            buyer_email = match.group(0) if match else None
+
         return {
             "platform": "pinduoduo",
             "order_id": str(payload.get("order_sn", "")),
             "buyer_nick": payload.get("buyer_nick"),
-            "buyer_message": payload.get("buyer_message", ""),
+            "buyer_message": buyer_message,
             "buyer_phone": payload.get("receiver_phone") or payload.get("buyer_phone"),
+            "buyer_email": buyer_email,
             "amount": (
                 payload.get("goods_price", 0) / 100
                 if payload.get("goods_price")

@@ -11,6 +11,7 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 LICENSE_KEY_PATTERN = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}")
+EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
 
 class TaobaoWebhookParser:
@@ -35,12 +36,19 @@ class TaobaoWebhookParser:
 
     def parse(self, payload: dict[str, Any]) -> dict[str, Any]:
         """解析淘宝订单 Webhook 数据。"""
+        buyer_message = payload.get("buyer_message", "")
+        buyer_email = payload.get("buyer_email")
+        if not buyer_email:
+            match = EMAIL_PATTERN.search(buyer_message)
+            buyer_email = match.group(0) if match else None
+
         return {
             "platform": "taobao",
             "order_id": str(payload.get("tid", "")),
             "buyer_nick": payload.get("buyer_nick"),
-            "buyer_message": payload.get("buyer_message", ""),
+            "buyer_message": buyer_message,
             "buyer_phone": payload.get("buyer_phone"),
+            "buyer_email": buyer_email,
             "amount": (
                 float(payload.get("payment", 0)) if payload.get("payment") else None
             ),

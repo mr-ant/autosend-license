@@ -3,7 +3,9 @@
 from datetime import date, datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jose import JWTError, jwt
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,11 +18,42 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api")
 
+security = HTTPBearer(auto_error=False)
 
-def get_current_admin(settings: Settings = Depends(get_settings)):
-    """管理后台认证依赖（简化版，实际应通过 OAuth2PasswordBearer 读取 token）。"""
-    # 仅为占位，生产环境请使用 JWT Bearer Token 认证
-    return {"username": settings.admin_username}
+
+def get_current_admin(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """JWT Bearer Token 认证依赖。"""
+    if not credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(
+            token,
+            settings.admin_jwt_secret,
+            algorithms=["HS256"],
+        )
+        username = payload.get("sub")
+        if username != settings.admin_username:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid credentials",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return {"username": username}
+    except JWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Invalid token: {exc}",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
 
 
 @router.get("/orders")
@@ -33,6 +66,7 @@ async def list_orders(
     end_date: Optional[date] = Query(None),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    admin: dict = Depends(get_current_admin),
 ):
     """查询订单列表。"""
     query = select(Order).order_by(Order.created_at.desc())
@@ -58,7 +92,11 @@ async def list_orders(
 
 
 @router.get("/orders/{order_id}")
-async def get_order(order_id: int, db: AsyncSession = Depends(get_db)):
+async def get_order(
+    order_id: int,
+    db: AsyncSession = Depends(get_db),
+    admin: dict = Depends(get_current_admin),
+):
     """查询单个订单详情。"""
     order = await db.get(Order, order_id)
     if not order:
@@ -91,6 +129,7 @@ async def retry_order(
 async def get_statistics(
     db: AsyncSession = Depends(get_db),
     stats_date: Optional[date] = Query(None),
+    admin: dict = Depends(get_current_admin),
 ):
     """统计信息。"""
     stats_date = stats_date or date.today()
@@ -122,13 +161,17 @@ async def get_statistics(
         )
     )
 
+    success_rate = None
+    if total and total > 0:
+        success_rate = round((completed or 0) / total, 4)
+
     return {
         "date": stats_date.isoformat(),
         "total": total,
         "completed": completed,
         "failed": failed,
         "refunded": refunded,
-        "success_rate": round((completed or 0) / (total or 1), 4),
+        "success_rate": success_rate,
     }
 
 
@@ -139,6 +182,7 @@ async def list_logs(
     action: Optional[str] = Query(None),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    admin: dict = Depends(get_current_admin),
 ):
     """查询操作日志。"""
     query = select(OperationLog).order_by(OperationLog.created_at.desc())

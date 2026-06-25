@@ -11,6 +11,7 @@ from app.models import OperationLog, Order, OrderStatus, PolicyMapping
 from app.services.keygen import KeygenClient
 from app.services.notification import LicenseInfo, NotificationService
 from app.services.taobao import extract_license_key
+from app.utils.alerting import AlertService
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -38,6 +39,7 @@ class OrderService:
         self.settings = settings or get_settings()
         self.keygen = keygen or KeygenClient(self.settings)
         self.notifier = notifier or NotificationService(self.settings)
+        self.alerting = AlertService(self.settings)
 
     async def get_or_create_order(self, order_data: dict[str, Any]) -> Order:
         """根据平台订单号获取或创建订单。"""
@@ -55,6 +57,7 @@ class OrderService:
                 order_id=order_data["order_id"],
                 buyer_nick=order_data.get("buyer_nick"),
                 buyer_phone=order_data.get("buyer_phone"),
+                buyer_email=order_data.get("buyer_email"),
                 product_sku=order_data["product_sku"],
                 product_name=order_data.get("product_name"),
                 amount=order_data.get("amount"),
@@ -68,6 +71,8 @@ class OrderService:
         order.buyer_message = order_data.get("buyer_message", "")
         if order_data.get("buyer_phone"):
             order.buyer_phone = order_data["buyer_phone"]
+        if order_data.get("buyer_email"):
+            order.buyer_email = order_data["buyer_email"]
 
         return order
 
@@ -104,6 +109,7 @@ class OrderService:
             await self._log_action(
                 order.id, "license_issued", True, response_data=license_data
             )
+            await self.alerting.on_order_success()
 
             return {"status": "success", "license_key": order.license_key}
 
@@ -115,6 +121,7 @@ class OrderService:
             await self._log_action(
                 order.id, "license_issued", False, error_message=str(exc)
             )
+            await self.alerting.on_order_failed()
             raise OrderProcessingError(str(exc)) from exc
 
     async def process_refund(self, order: Order) -> dict[str, Any]:
@@ -148,6 +155,7 @@ class OrderService:
             await self._log_action(
                 order.id, "refund_processed", False, error_message=str(exc)
             )
+            await self.alerting.on_order_failed()
             raise OrderProcessingError(str(exc)) from exc
 
     async def _get_policy(self, order: Order) -> PolicyMapping:
@@ -161,7 +169,8 @@ class OrderService:
         policy = result.scalar_one_or_none()
         if not policy:
             raise OrderProcessingError(
-                f"Policy not found for platform={order.platform}, sku={order.product_sku}"
+                f"Policy not found for platform={order.platform}, "
+                f"sku={order.product_sku}"
             )
         return policy
 
@@ -211,7 +220,7 @@ class OrderService:
 
     async def _find_historical_order(self, order: Order) -> Optional[Order]:
         """查找同一买家、同一 SKU 的历史已完成订单。"""
-        if not order.buyer_nick and not order.buyer_phone:
+        if not order.buyer_nick and not order.buyer_phone and not order.buyer_email:
             return None
 
         query = select(Order).where(
@@ -221,10 +230,18 @@ class OrderService:
             Order.license_id.isnot(None),
         )
 
+        conditions = []
         if order.buyer_nick:
-            query = query.where(Order.buyer_nick == order.buyer_nick)
-        elif order.buyer_phone:
-            query = query.where(Order.buyer_phone == order.buyer_phone)
+            conditions.append(Order.buyer_nick == order.buyer_nick)
+        if order.buyer_phone:
+            conditions.append(Order.buyer_phone == order.buyer_phone)
+        if order.buyer_email:
+            conditions.append(Order.buyer_email == order.buyer_email)
+
+        # 任一条件匹配即可
+        from sqlalchemy import or_
+
+        query = query.where(or_(*conditions))
 
         query = query.order_by(Order.created_at.desc())
         result = await self.db.execute(query)

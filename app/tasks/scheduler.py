@@ -9,6 +9,7 @@ from app.config import get_settings
 from app.database import AsyncSessionLocal
 from app.models import Order, OrderStatus
 from app.services.order import OrderService
+from app.services.platform import PlatformQueryService, PlatformStatus
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -24,7 +25,9 @@ async def poll_unprocessed_orders() -> None:
     async with AsyncSessionLocal() as db:
         result = await db.execute(
             select(Order).where(
-                Order.status.in_([OrderStatus.PENDING.value, OrderStatus.FAILED.value]),
+                Order.status.in_(
+                    [OrderStatus.PENDING.value, OrderStatus.PROCESSING.value]
+                ),
                 Order.created_at <= cutoff,
                 Order.retry_count < 3,
             )
@@ -36,12 +39,26 @@ async def poll_unprocessed_orders() -> None:
 
         logger.info("poll_unprocessed_orders", count=len(orders))
 
-        service = OrderService(db, settings=settings)
+        platform_svc = PlatformQueryService(settings)
+        order_svc = OrderService(db, settings=settings)
+
         for order in orders:
             try:
-                # 简化：生产环境应调用平台 API 查询真实状态
-                # 此处仅重试处理未完成的付款订单
-                await service.process_paid_order(order)
+                # 查询平台真实状态
+                platform_status = await platform_svc.query_order_status(
+                    order.platform, order.order_id
+                )
+
+                if platform_status == PlatformStatus.REFUNDED:
+                    await order_svc.process_refund(order)
+                elif platform_status == PlatformStatus.PAID:
+                    await order_svc.process_paid_order(order)
+                else:
+                    logger.info(
+                        "poll_order_status_unknown",
+                        order_id=order.id,
+                        platform_status=platform_status,
+                    )
             except Exception as exc:
                 logger.error(
                     "poll_process_failed",

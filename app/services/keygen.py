@@ -1,7 +1,7 @@
 """Keygen API 集成服务。"""
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Optional, cast
 from urllib.parse import urlparse
 
 import httpx
@@ -72,7 +72,7 @@ class KeygenClient:
                 order_id=order.id,
                 platform=order.platform,
             )
-            return data
+            return cast(dict[str, Any], data)
 
     async def extend_license(self, license_id: str) -> dict[str, Any]:
         """将 License 有效期延长一年。"""
@@ -115,7 +115,7 @@ class KeygenClient:
                 license_id=license_id,
                 new_expiry=new_expiry.isoformat(),
             )
-            return data
+            return cast(dict[str, Any], data)
 
     async def update_license_expiry(
         self, license_id: str, new_expiry: datetime
@@ -142,7 +142,7 @@ class KeygenClient:
                 license_id=license_id,
                 new_expiry=new_expiry.isoformat(),
             )
-            return data
+            return cast(dict[str, Any], data)
 
     async def delete_license(self, license_id: str) -> bool:
         """物理删除 License，用于升级/降级。"""
@@ -172,7 +172,7 @@ class KeygenClient:
             response.raise_for_status()
             meta = response.json().get("meta", {})
             if meta.get("valid"):
-                return meta.get("license")
+                return cast(Optional[dict[str, Any]], meta.get("license"))
             return None
 
     async def get_license(self, license_id: str) -> Optional[dict[str, Any]]:
@@ -184,4 +184,4 @@ class KeygenClient:
             if response.status_code == 404:
                 return None
             response.raise_for_status()
-            return response.json()["data"]
+            return cast(Optional[dict[str, Any]], response.json()["data"])
