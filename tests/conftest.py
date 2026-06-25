@@ -27,7 +27,8 @@ async def db():
 def settings():
     return Settings(
         keygen_api_url="https://api.update.ttmeow.com",
-        keygen_product_token="test",
+        keygen_account_id="test_account",
+        keygen_token="test",
         keygen_product_id="test",
         database_url="sqlite+aiosqlite:///:memory:",
         sku_pro_1y="sku_pro_1year",

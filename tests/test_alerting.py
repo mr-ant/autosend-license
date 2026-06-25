@@ -15,7 +15,8 @@ class TestAlertService:
     def alert_service(self):
         settings = Settings(
             keygen_api_url="https://api.update.ttmeow.com",
-            keygen_product_token="test",
+            keygen_account_id="test_account",
+            keygen_token="test",
             keygen_product_id="test",
             database_url="sqlite+aiosqlite:///:memory:",
             sku_pro_1y="sku_pro_1year",
@@ -29,6 +30,8 @@ class TestAlertService:
             smtp_user="user",
             smtp_pass="pass",
             smtp_from="alerts@example.com",
+            alert_email_recipients="ops@example.com",
+            alert_sms_recipients="13800138000",
         )
         return AlertService(settings)
 
@@ -59,3 +62,13 @@ class TestAlertService:
                 message="连续 5 个订单失败",
             )
             mock.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_consecutive_failures_trigger_alert(self, alert_service):
+        """连续失败达到阈值触发告警。"""
+        with patch.object(
+            alert_service, "send_alert", new_callable=AsyncMock
+        ) as mock_alert:
+            for _ in range(AlertService.CONSECUTIVE_FAILURES_THRESHOLD):
+                await alert_service.on_order_failed()
+            mock_alert.assert_called_once()

@@ -1,13 +1,14 @@
 """拼多多开放平台 API 与 Webhook 解析。"""
 
-import hashlib
-import hmac
+import json
 import re
 from typing import Any, Optional
 
 from app.config import Settings, get_settings
+from app.services.pinduoduo_api import _pdd_webhook_sign
 from app.services.taobao import extract_license_key
 from app.utils.logger import get_logger
+from app.utils.security import constant_time_compare
 
 logger = get_logger(__name__)
 
@@ -23,19 +24,31 @@ class PinduoduoWebhookParser:
     def verify_signature(self, body: bytes, sign: str) -> bool:
         """验证拼多多 Webhook 签名。
 
-        签名算法：md5(client_id + body + client_secret)
-        参考：https://open.pinduoduo.com/application/document/browse?idStr=xxx
+        规则：
+        1. 排除 sign 字段；
+        2. 按 key 字典序排序；
+        3. http_build_query（RFC3986），末尾无 &；
+        4. HMAC-SHA256(callback_secret, 拼接串)， lowercase hex。
         """
-        secret = self.settings.pinduoduo_client_secret
-        client_id = self.settings.pinduoduo_client_id
-        if not secret or not client_id:
-            logger.warning("pinduoduo_credentials_not_configured")
+        callback_secret = self.settings.pinduoduo_callback_secret
+        if not callback_secret:
+            logger.warning("pinduoduo_callback_secret_not_configured")
             return False
 
-        expected = hashlib.md5(
-            f"{client_id}{body.decode()}{secret}".encode()
-        ).hexdigest()
-        return hmac.compare_digest(sign, expected)
+        if not sign:
+            return False
+
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            logger.warning("pinduoduo_webhook_body_parse_failed", error=str(exc))
+            return False
+
+        if not isinstance(payload, dict):
+            return False
+
+        expected = _pdd_webhook_sign(payload, callback_secret)
+        return constant_time_compare(sign, expected)
 
     def parse(self, payload: dict[str, Any]) -> dict[str, Any]:
         """解析拼多多订单 Webhook 数据。"""
@@ -67,7 +80,7 @@ class PinduoduoWebhookParser:
     @staticmethod
     def _detect_event_type(payload: dict[str, Any]) -> str:
         """根据订单状态判断事件类型。"""
-        # 拼多多订单状态：1=待发货（已付款），2=已发货，等
+        # 拼多多订单状态：1=待发货（已付款），2=已发货等
         status = payload.get("order_status")
         if status == 1:
             return "paid"

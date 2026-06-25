@@ -1,22 +1,18 @@
 """授权码通知服务。"""
 
-import base64
-import hashlib
-import hmac
-import smtplib
-import time
-import uuid
 from dataclasses import dataclass
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Optional
-from urllib.parse import quote, urlencode
 
-import httpx
+import aiosmtplib
 
 from app.config import Settings, get_settings
 from app.models import Order
+from app.services.pinduoduo_api import PinduoduoAPIClient
+from app.services.taobao_api import TaobaoAPIClient
 from app.utils.logger import get_logger
+from app.utils.sms import SmsClient
 
 logger = get_logger(__name__)
 
@@ -32,8 +28,17 @@ class LicenseInfo:
 class NotificationService:
     """通知服务：优先站内信，失败后尝试短信/邮件。"""
 
-    def __init__(self, settings: Optional[Settings] = None) -> None:
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        taobao_client: Optional[TaobaoAPIClient] = None,
+        pinduoduo_client: Optional[PinduoduoAPIClient] = None,
+        sms_client: Optional[SmsClient] = None,
+    ) -> None:
         self.settings = settings or get_settings()
+        self.taobao_client = taobao_client or TaobaoAPIClient(self.settings)
+        self.pinduoduo_client = pinduoduo_client or PinduoduoAPIClient(self.settings)
+        self.sms_client = sms_client or SmsClient(self.settings)
 
     async def send_license(self, order: Order, license_info: LicenseInfo) -> bool:
         """发送授权码通知，默认只发送一次。"""
@@ -58,7 +63,7 @@ class NotificationService:
 
         # 2. 站内信失败则尝试短信
         if order.buyer_phone:
-            sent = await self._send_sms(order, message)
+            sent = await self._send_sms(order, license_info)
             if sent:
                 logger.info(
                     "license_sent",
@@ -99,116 +104,47 @@ class NotificationService:
         )
 
     async def _send_taobao_message(self, order: Order, message: str) -> bool:
-        """发送淘宝站内信。"""
+        """发送淘宝千牛/开放 IM 客服消息。"""
         if not self.settings.taobao_app_key or not order.buyer_nick:
             return False
 
-        try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    "https://gw.api.taobao.com/router/rest",
-                    params={
-                        "method": "alibaba.aliqin.lg.service.send",
-                        "app_key": self.settings.taobao_app_key,
-                        "sign_method": "hmac",
-                        "timestamp": "",
-                        "format": "json",
-                        "v": "2.0",
-                    },
-                    data={
-                        "sign": "",
-                        "session": order.buyer_nick,
-                        "message": message,
-                    },
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                )
-                result = response.json()
-                return result.get("error_response") is None
-        except Exception as exc:
-            logger.warning(
-                "taobao_in_site_failed", buyer=order.buyer_nick, error=str(exc)
-            )
-            return False
+        open_uid = order.buyer_open_uid or order.buyer_nick
+        if open_uid == order.buyer_nick:
+            # 未拿到 open_uid 时尝试通过订单号查询
+            queried = await self.taobao_client.get_buyer_open_uid(order.order_id)
+            if queried:
+                open_uid = queried
+
+        return await self.taobao_client.send_customer_message(open_uid, message)
 
     async def _send_pinduoduo_message(self, order: Order, message: str) -> bool:
-        """发送拼多多站内信。"""
+        """发送拼多多客服消息。"""
         if not self.settings.pinduoduo_client_id or not order.buyer_nick:
             return False
 
-        try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    "https://gw.pinduoduo.com/api/router",
-                    json={
-                        "client_id": self.settings.pinduoduo_client_id,
-                        "access_token": self.settings.pinduoduo_client_secret,
-                        "type": "pdd.message.service.send",
-                        "payload": {
-                            "buyer_nick": order.buyer_nick,
-                            "message": message,
-                        },
-                    },
-                )
-                result = response.json()
-                return result.get("error_response") is None
-        except Exception as exc:
-            logger.warning(
-                "pinduoduo_in_site_failed", buyer=order.buyer_nick, error=str(exc)
-            )
+        user_id = await self.pinduoduo_client.get_buyer_user_id(order.order_id)
+        if not user_id:
             return False
 
-    async def _send_sms(self, order: Order, message: str) -> bool:
-        """发送短信（阿里云）。"""
-        if not all(
-            [
-                self.settings.aliyun_access_key_id,
-                self.settings.aliyun_access_key_secret,
-                self.settings.aliyun_sms_sign_name,
-                self.settings.aliyun_sms_template_code,
-            ]
-        ):
+        return await self.pinduoduo_client.send_service_message(
+            user_id, message, order_sn=order.order_id
+        )
+
+    async def _send_sms(self, order: Order, license_info: LicenseInfo) -> bool:
+        """发送短信（阿里云官方 SDK）。"""
+        if not order.buyer_phone:
             return False
 
-        try:
-            params = {
-                "SignatureMethod": "HMAC-SHA256",
-                "SignatureVersion": "1.0",
-                "Format": "JSON",
-                "AccessKeyId": self.settings.aliyun_access_key_id,
-                "Timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "SignatureNonce": str(uuid.uuid4()),
-                "Action": "SendSms",
-                "Version": "2017-05-25",
-                "PhoneNumbers": order.buyer_phone,
-                "SignName": self.settings.aliyun_sms_sign_name,
-                "TemplateCode": self.settings.aliyun_sms_template_code,
-                "TemplateParam": '{"code":"' + message + '"}',
-            }
-
-            sorted_params = sorted(params.items())
-            canonical = urlencode(sorted_params)
-            sign_string = f"GET&%2F&{quote(canonical, safe='')}"
-            signature = base64.b64encode(
-                hmac.new(
-                    f"{self.settings.aliyun_access_key_secret}&".encode(),
-                    sign_string.encode(),
-                    hashlib.sha256,
-                ).digest()
-            ).decode()
-
-            async with httpx.AsyncClient() as client:
-                response = await client.get(
-                    "https://dysmsapi.aliyuncs.com/",
-                    params={**params, "Signature": signature},
-                )
-                result = response.json()
-                return bool(result.get("Code") == "OK")
-        except Exception as exc:
-            logger.warning("aliyun_sms_failed", phone=order.buyer_phone, error=str(exc))
-            return False
+        return await self.sms_client.send(
+            phone_numbers=order.buyer_phone,
+            template_param={
+                "code": license_info.key,
+                "expiry": license_info.expiry,
+            },
+        )
 
     async def _send_email(self, order: Order, message: str) -> bool:
-        """发送邮件。"""
+        """发送邮件（异步 SMTP）。"""
         smtp_host = self.settings.smtp_host
         smtp_user = self.settings.smtp_user
         smtp_pass = self.settings.smtp_pass
@@ -226,11 +162,14 @@ class NotificationService:
             email_msg["Subject"] = "您的授权码已发放"
             email_msg.attach(MIMEText(message, "plain", "utf-8"))
 
-            with smtplib.SMTP(smtp_host, self.settings.smtp_port) as server:
-                server.starttls()
-                server.login(smtp_user, smtp_pass)
-                server.send_message(email_msg)
-
+            await aiosmtplib.send(
+                email_msg,
+                hostname=smtp_host,
+                port=self.settings.smtp_port,
+                username=smtp_user,
+                password=smtp_pass,
+                start_tls=True,
+            )
             return True
         except Exception as exc:
             logger.warning("smtp_email_failed", email=buyer_email, error=str(exc))

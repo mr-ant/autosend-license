@@ -16,13 +16,18 @@ logger = get_logger(__name__)
 
 scheduler = AsyncIOScheduler()
 
+# 已完成订单退款检测窗口（30 天）
+REFUND_POLL_WINDOW_DAYS = 30
+
 
 async def poll_unprocessed_orders() -> None:
     """轮询未处理订单与可能已退款的订单。"""
     settings = get_settings()
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=5)
 
     async with AsyncSessionLocal() as db:
+        # 1. 处理未完成的订单（补漏）
         result = await db.execute(
             select(Order).where(
                 Order.status.in_(
@@ -32,27 +37,49 @@ async def poll_unprocessed_orders() -> None:
                 Order.retry_count < 3,
             )
         )
-        orders = result.scalars().all()
+        unprocessed_orders = result.scalars().all()
 
+        # 2. 检测近期已完成订单是否发生退款
+        refund_window_start = now - timedelta(days=REFUND_POLL_WINDOW_DAYS)
+        result = await db.execute(
+            select(Order).where(
+                Order.status == OrderStatus.COMPLETED.value,
+                Order.processed_at >= refund_window_start,
+                Order.license_id.isnot(None),
+            )
+        )
+        completed_orders = result.scalars().all()
+
+        orders = list(unprocessed_orders) + list(completed_orders)
         if not orders:
             return
 
-        logger.info("poll_unprocessed_orders", count=len(orders))
+        logger.info(
+            "poll_unprocessed_orders",
+            unprocessed=len(unprocessed_orders),
+            refund_check=len(completed_orders),
+        )
 
         platform_svc = PlatformQueryService(settings)
         order_svc = OrderService(db, settings=settings)
 
         for order in orders:
             try:
-                # 查询平台真实状态
                 platform_status = await platform_svc.query_order_status(
                     order.platform, order.order_id
                 )
 
                 if platform_status == PlatformStatus.REFUNDED:
+                    if order.status == OrderStatus.COMPLETED.value:
+                        logger.info(
+                            "poll_refund_detected",
+                            order_id=order.id,
+                            platform=order.platform,
+                        )
                     await order_svc.process_refund(order)
                 elif platform_status == PlatformStatus.PAID:
-                    await order_svc.process_paid_order(order)
+                    if order.status != OrderStatus.COMPLETED.value:
+                        await order_svc.process_paid_order(order)
                 else:
                     logger.info(
                         "poll_order_status_unknown",

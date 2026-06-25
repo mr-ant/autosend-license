@@ -18,6 +18,9 @@ dependencies = [
     "email-validator>=2.2.0,<3.0.0",
     "redis>=5.0.0,<6.0.0",
     "structlog>=24.4.0,<25.0.0",
+    "aiosmtplib>=3.0.0,<4.0.0",
+    "alibabacloud-dysmsapi20170525>=2.0.24,<3.0.0",
+    "alibabacloud-tea-openapi>=0.3.12,<1.0.0",
 ]
 
 [project.optional-dependencies]
@@ -26,6 +29,7 @@ test = [
     "pytest-asyncio>=0.23.0,<0.24.0",
     "pytest-httpx>=0.30.0,<0.32.0",
     "aiosqlite>=0.20.0,<0.21.0",
+    "mypy>=1.10.0,<2.0.0",
 ]
 
 [tool.pytest.ini_options]

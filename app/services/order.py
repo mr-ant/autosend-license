@@ -56,11 +56,13 @@ class OrderService:
                 platform=order_data["platform"],
                 order_id=order_data["order_id"],
                 buyer_nick=order_data.get("buyer_nick"),
+                buyer_open_uid=order_data.get("buyer_open_uid"),
                 buyer_phone=order_data.get("buyer_phone"),
                 buyer_email=order_data.get("buyer_email"),
                 product_sku=order_data["product_sku"],
                 product_name=order_data.get("product_name"),
                 amount=order_data.get("amount"),
+                raw_data=order_data.get("raw"),
                 status=OrderStatus.PENDING.value,
             )
             self.db.add(order)
@@ -69,10 +71,14 @@ class OrderService:
 
         # 更新可能变化的字段
         order.buyer_message = order_data.get("buyer_message", "")
+        if order_data.get("buyer_open_uid"):
+            order.buyer_open_uid = order_data["buyer_open_uid"]
         if order_data.get("buyer_phone"):
             order.buyer_phone = order_data["buyer_phone"]
         if order_data.get("buyer_email"):
             order.buyer_email = order_data["buyer_email"]
+        if order_data.get("raw"):
+            order.raw_data = order_data["raw"]
 
         return order
 
