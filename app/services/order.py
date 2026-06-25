@@ -38,7 +38,7 @@ class OrderService:
         self.db = db
         self.settings = settings or get_settings()
         self.keygen = keygen or KeygenClient(self.settings)
-        self.notifier = notifier or NotificationService(self.settings)
+        self.notifier = notifier or NotificationService(self.settings, db=db)
         self.alerting = AlertService(self.settings)
 
     async def get_or_create_order(self, order_data: dict[str, Any]) -> Order:

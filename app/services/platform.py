@@ -2,6 +2,8 @@
 
 from enum import Enum
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.config import Settings, get_settings
 from app.services.pinduoduo_api import PinduoduoAPIClient, PinduoduoAPIError
 from app.services.taobao_api import TaobaoAPIClient, TaobaoAPIError
@@ -24,12 +26,15 @@ class PlatformQueryService:
     def __init__(
         self,
         settings: Settings | None = None,
+        db: AsyncSession | None = None,
         taobao_client: TaobaoAPIClient | None = None,
         pinduoduo_client: PinduoduoAPIClient | None = None,
     ) -> None:
         self.settings = settings or get_settings()
-        self.taobao_client = taobao_client or TaobaoAPIClient(self.settings)
-        self.pinduoduo_client = pinduoduo_client or PinduoduoAPIClient(self.settings)
+        self.taobao_client = taobao_client or TaobaoAPIClient(self.settings, db=db)
+        self.pinduoduo_client = pinduoduo_client or PinduoduoAPIClient(
+            self.settings, db=db
+        )
 
     async def query_order_status(self, platform: str, order_id: str) -> PlatformStatus:
         """查询平台真实订单状态。"""

@@ -9,6 +9,7 @@ from typing import Any, Optional, cast
 from urllib.parse import quote, urlencode
 
 import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.utils.logger import get_logger
@@ -63,10 +64,22 @@ def _pdd_webhook_sign(payload: dict[str, Any], callback_secret: str) -> str:
 class PinduoduoAPIClient:
     """拼多多开放平台 API 异步客户端。"""
 
-    def __init__(self, settings: Optional[Settings] = None) -> None:
+    PLATFORM = "pinduoduo"
+
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        db: Optional[AsyncSession] = None,
+    ) -> None:
         self.settings = settings or get_settings()
         self.access_token = self.settings.pinduoduo_access_token
         self.refresh_token = self.settings.pinduoduo_refresh_token
+        self._token_store: Optional[Any] = None
+        self._tokens_loaded = False
+        if db is not None:
+            from app.services.token_store import TokenStore
+
+            self._token_store = TokenStore(db)
 
     def _base_params(self, api_type: str) -> dict[str, Any]:
         return {
@@ -78,6 +91,31 @@ class PinduoduoAPIClient:
             "version": "V1",
         }
 
+    async def _ensure_tokens_loaded(self) -> None:
+        """首次调用时从数据库加载 token（如配置了持久化存储）。"""
+        if self._tokens_loaded or self._token_store is None:
+            return
+        access_token = await self._token_store.load(self.PLATFORM, "access_token")
+        refresh_token = await self._token_store.load(self.PLATFORM, "refresh_token")
+        if access_token:
+            self.access_token = access_token
+        if refresh_token:
+            self.refresh_token = refresh_token
+        self._tokens_loaded = True
+
+    async def _save_tokens(self) -> None:
+        """将当前 token 持久化到数据库。"""
+        if self._token_store is None:
+            return
+        if self.access_token:
+            await self._token_store.save(
+                self.PLATFORM, "access_token", self.access_token
+            )
+        if self.refresh_token:
+            await self._token_store.save(
+                self.PLATFORM, "refresh_token", self.refresh_token
+            )
+
     async def _call(
         self, api_type: str, business_params: dict[str, Any]
     ) -> dict[str, Any]:
@@ -87,6 +125,8 @@ class PinduoduoAPIClient:
             or not self.settings.pinduoduo_client_secret
         ):
             raise PinduoduoAPIError("Pinduoduo client_id/client_secret not configured")
+
+        await self._ensure_tokens_loaded()
 
         params = self._base_params(api_type)
 
@@ -133,6 +173,7 @@ class PinduoduoAPIClient:
 
         self.access_token = data["access_token"]
         self.refresh_token = data.get("refresh_token", self.refresh_token)
+        await self._save_tokens()
         logger.info("pinduoduo_token_refreshed")
         return cast(dict[str, Any], data)
 

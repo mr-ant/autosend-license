@@ -60,7 +60,7 @@ async def poll_unprocessed_orders() -> None:
             refund_check=len(completed_orders),
         )
 
-        platform_svc = PlatformQueryService(settings)
+        platform_svc = PlatformQueryService(settings, db=db)
         order_svc = OrderService(db, settings=settings)
 
         for order in orders:

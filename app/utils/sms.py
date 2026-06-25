@@ -1,5 +1,6 @@
 """阿里云短信发送工具（基于官方 SDK）。"""
 
+import json
 from typing import Optional
 
 from alibabacloud_dysmsapi20170525 import models as dysmsapi_models
@@ -65,7 +66,7 @@ class SmsClient:
                 phone_numbers=phone_numbers,
                 sign_name=sign_name,
                 template_code=template_code,
-                template_param=str(template_param),
+                template_param=json.dumps(template_param, ensure_ascii=False),
             )
             response = await client.send_sms_async(request)
             body = response.body

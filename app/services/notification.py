@@ -6,6 +6,7 @@ from email.mime.text import MIMEText
 from typing import Optional
 
 import aiosmtplib
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.models import Order
@@ -31,13 +32,16 @@ class NotificationService:
     def __init__(
         self,
         settings: Optional[Settings] = None,
+        db: Optional[AsyncSession] = None,
         taobao_client: Optional[TaobaoAPIClient] = None,
         pinduoduo_client: Optional[PinduoduoAPIClient] = None,
         sms_client: Optional[SmsClient] = None,
     ) -> None:
         self.settings = settings or get_settings()
-        self.taobao_client = taobao_client or TaobaoAPIClient(self.settings)
-        self.pinduoduo_client = pinduoduo_client or PinduoduoAPIClient(self.settings)
+        self.taobao_client = taobao_client or TaobaoAPIClient(self.settings, db=db)
+        self.pinduoduo_client = pinduoduo_client or PinduoduoAPIClient(
+            self.settings, db=db
+        )
         self.sms_client = sms_client or SmsClient(self.settings)
 
     async def send_license(self, order: Order, license_info: LicenseInfo) -> bool:

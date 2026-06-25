@@ -108,3 +108,20 @@ class OperationLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class PlatformToken(Base):
+    """第三方平台 access_token / refresh_token 持久化表。"""
+
+    __tablename__ = "platform_tokens"
+    __table_args__ = (
+        UniqueConstraint("platform", "token_type", name="uix_platform_token_type"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    platform: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    token_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    token_value: Mapped[str] = mapped_column(String(500), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
