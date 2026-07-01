@@ -76,17 +76,34 @@ class PinduoduoAPIClient:
         self.refresh_token = self.settings.pinduoduo_refresh_token
         self._token_store: Optional[Any] = None
         self._tokens_loaded = False
+        self._client: Optional[httpx.AsyncClient] = None
         if db is not None:
             from app.services.token_store import TokenStore
 
             self._token_store = TokenStore(db)
 
+    async def _get_client(self) -> httpx.AsyncClient:
+        """获取或创建共享 httpx 客户端。"""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=30.0,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+        return self._client
+
+    async def close(self) -> None:
+        """关闭客户端连接池。"""
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
+
     def _base_params(self, api_type: str) -> dict[str, Any]:
+        import time
+
         return {
             "type": api_type,
             "client_id": self.settings.pinduoduo_client_id,
             "access_token": self.access_token,
-            "timestamp": str(int(__import__("time").time())),
+            "timestamp": str(int(time.time())),
             "data_type": "JSON",
             "version": "V1",
         }
@@ -104,16 +121,16 @@ class PinduoduoAPIClient:
         self._tokens_loaded = True
 
     async def _save_tokens(self) -> None:
-        """将当前 token 持久化到数据库。"""
+        """将当前 token 持久化到数据库（不自动commit，由调用方控制）。"""
         if self._token_store is None:
             return
         if self.access_token:
             await self._token_store.save(
-                self.PLATFORM, "access_token", self.access_token
+                self.PLATFORM, "access_token", self.access_token, autocommit=False
             )
         if self.refresh_token:
             await self._token_store.save(
-                self.PLATFORM, "refresh_token", self.refresh_token
+                self.PLATFORM, "refresh_token", self.refresh_token, autocommit=False
             )
 
     async def _call(
@@ -134,13 +151,12 @@ class PinduoduoAPIClient:
             **params,
             **business_params,
         }
-        # 拼多多要求签名覆盖全部参数
         payload["sign"] = _pdd_sign(payload, self.settings.pinduoduo_client_secret)
 
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(PINDUODUO_GATEWAY, json=payload)
-            response.raise_for_status()
-            data = response.json()
+        client = await self._get_client()
+        response = await client.post(PINDUODUO_GATEWAY, json=payload)
+        response.raise_for_status()
+        data = response.json()
 
         if data.get("error_response"):
             err = data["error_response"]
@@ -161,10 +177,10 @@ class PinduoduoAPIClient:
             "grant_type": "refresh_token",
             "refresh_token": self.refresh_token,
         }
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(PINDUODUO_TOKEN_URL, json=body)
-            response.raise_for_status()
-            data = response.json()
+        client = await self._get_client()
+        response = await client.post(PINDUODUO_TOKEN_URL, json=body)
+        response.raise_for_status()
+        data = response.json()
 
         if "error" in data or "access_token" not in data:
             raise PinduoduoAPIError(

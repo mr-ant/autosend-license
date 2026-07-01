@@ -28,9 +28,6 @@ class Settings(BaseSettings):
     # 数据库
     database_url: str
 
-    # Redis
-    redis_url: Optional[str] = None
-
     # SKU 映射
     sku_pro_1y: str
     sku_enterprise_1y: str
@@ -70,6 +67,12 @@ class Settings(BaseSettings):
 
     # Webhook 安全
     webhook_allowed_ips: Optional[str] = None
+
+    # 限流（单进程内存实现，多 worker 部署时请在反向代理层统一限流）
+    admin_rate_limit_window: int = 60
+    admin_rate_limit_max_requests: int = 100
+    webhook_rate_limit_window: int = 60
+    webhook_rate_limit_max: int = 200
 
     # 告警通知
     alert_email_recipients: Optional[str] = None

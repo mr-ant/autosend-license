@@ -25,26 +25,31 @@
 ```
 app/
 ├── api/
-│   ├── admin.py          # 管理后台 API
+│   ├── admin.py          # 管理后台 API（含登录认证）
 │   └── webhook.py        # 淘宝/拼多多 Webhook 入口
 ├── services/
-│   ├── keygen.py         # Keygen CE API 客户端
+│   ├── keygen.py         # Keygen CE API 异步客户端
 │   ├── notification.py   # 通知服务（站内信/短信/邮件）
 │   ├── order.py          # 订单处理核心逻辑
 │   ├── platform.py       # 平台订单状态查询
 │   ├── pinduoduo.py      # 拼多多 Webhook 解析
-│   └── taobao.py         # 淘宝 Webhook 解析
+│   ├── pinduoduo_api.py  # 拼多多开放平台 API 客户端
+│   ├── taobao.py         # 淘宝 Webhook 解析
+│   ├── taobao_api.py     # 淘宝开放平台 API 客户端
+│   └── token_store.py    # 平台 Token 持久化存储
 ├── tasks/
 │   └── scheduler.py      # 定时轮询补漏任务
 ├── utils/
 │   ├── alerting.py       # 告警服务
-│   └── logger.py         # 日志配置
+│   ├── logger.py         # 日志配置
+│   ├── security.py       # 安全工具（常量时间比较等）
+│   ├── signature.py      # 签名验证模块导出
+│   └── sms.py            # 阿里云短信发送
 ├── config.py             # 应用配置
 ├── database.py           # 数据库连接
 ├── main.py               # FastAPI 入口
 └── models.py             # SQLAlchemy 模型
 
-docs/                     # 文档与计划
 migrations/               # Alembic 迁移脚本
 scripts/seed_policies.py  # SKU 策略初始化脚本
 tests/                    # 测试用例
@@ -78,14 +83,15 @@ cp .env.example .env
 | 配置项 | 说明 |
 |--------|------|
 | `KEYGEN_API_URL` | Keygen CE 实例地址 |
-| `KEYGEN_PRODUCT_TOKEN` | Keygen 产品 Token |
+| `KEYGEN_ACCOUNT_ID` | Keygen 账户 ID |
+| `KEYGEN_TOKEN` | Keygen API Token |
 | `KEYGEN_PRODUCT_ID` | Keygen 产品 ID |
 | `DATABASE_URL` | 数据库连接地址，如 `postgresql+asyncpg://user:password@localhost:5432/keygen_taobao` |
 | `SKU_PRO_1Y` | 专业版 1 年 SKU |
 | `SKU_ENTERPRISE_1Y` | 企业版 1 年 SKU |
 | `ADMIN_JWT_SECRET` | 管理后台 JWT 密钥 |
 | `ADMIN_USERNAME` | 管理后台用户名 |
-| `ADMIN_PASSWORD` | 管理后台密码 |
+| `ADMIN_PASSWORD` | 管理后台密码（支持明文或 bcrypt 哈希） |
 
 通知与平台接入为可选项，不配置时对应功能自动关闭：
 
@@ -136,6 +142,21 @@ docker-compose up -d
 docker-compose exec app uv run alembic upgrade head
 ```
 
+### 生产部署注意事项
+
+#### 多进程与限流
+
+应用当前使用进程内存实现请求限流（管理后台与 Webhook 接口），相关参数可通过环境变量调整：
+
+| 配置项 | 说明 | 默认值 |
+|--------|------|--------|
+| `ADMIN_RATE_LIMIT_WINDOW` | 管理后台限流时间窗口（秒） | 60 |
+| `ADMIN_RATE_LIMIT_MAX_REQUESTS` | 管理后台窗口内最大请求数 | 100 |
+| `WEBHOOK_RATE_LIMIT_WINDOW` | Webhook 限流时间窗口（秒） | 60 |
+| `WEBHOOK_RATE_LIMIT_MAX` | Webhook 窗口内最大请求数 | 200 |
+
+**注意**：进程内存限流仅在单 worker 场景下准确。若使用 Uvicorn 多 worker（`--workers N`）或多实例部署，每个进程拥有独立的计数器，实际限流阈值会被放大。生产环境建议在反向代理（如 Nginx `limit_req`、Caddy `rate_limit`）或 API 网关层统一限流，或接入 Redis 等共享存储。
+
 ## 测试
 
 ```bash
@@ -171,7 +192,7 @@ Headers:
 Body: <淘宝订单 JSON>
 ```
 
-签名算法：`hmac_sha256(app_secret, timestamp + body)`
+签名算法：TOP 标准 MD5 签名（剔除 sign 与空值参数，按参数名 ASCII 升序排序，拼接 key+value，对 `app_secret + 拼接串 + app_secret` 做 MD5 后转大写）
 
 #### 拼多多 Webhook
 
@@ -182,9 +203,34 @@ Headers:
 Body: <拼多多订单 JSON>
 ```
 
-签名算法：`md5(client_id + body + client_secret)`
+签名算法：HMAC-SHA256（排除 sign 字段，按 key 字典序排序，RFC3986 URL 编码拼接为 key=value&key=value，使用 callback_secret 做 HMAC-SHA256 小写 hex）
 
 ### 管理后台
+
+首先通过登录接口获取 JWT Token：
+
+```http
+POST /api/auth/login
+Content-Type: application/json
+
+{
+  "username": "admin",
+  "password": "your_password"
+}
+```
+
+响应：
+```json
+{
+  "access_token": "<jwt_token>",
+  "token_type": "bearer"
+}
+```
+
+> 管理员密码支持明文或 bcrypt 哈希格式。生成 bcrypt 哈希：
+> ```bash
+> uv run python -c "from app.api.admin import _hash_password; print(_hash_password('your_password'))"
+> ```
 
 所有管理接口都需要 JWT Bearer Token：
 
@@ -193,22 +239,11 @@ GET /api/orders
 Authorization: Bearer <jwt_token>
 ```
 
-JWT Token 生成示例（sub 需等于 `ADMIN_USERNAME`）：
-
-```python
-from jose import jwt
-
-token = jwt.encode(
-    {"sub": "admin"},
-    ADMIN_JWT_SECRET,
-    algorithm="HS256"
-)
-```
-
 主要接口：
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
+| POST | `/api/auth/login` | 管理员登录，获取 JWT |
 | GET | `/api/orders` | 查询订单列表 |
 | GET | `/api/orders/{order_id}` | 查询订单详情 |
 | POST | `/api/orders/{order_id}/retry` | 手动重试订单 |

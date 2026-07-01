@@ -3,15 +3,26 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from app.api import admin, webhook
 from app.config import get_settings
 from app.database import engine
+from app.services.keygen import KeygenClient
 from app.tasks.scheduler import shutdown_scheduler, start_scheduler
 from app.utils.logger import configure_logging, get_logger
 
 configure_logging()
 logger = get_logger(__name__)
+
+_keygen_client: KeygenClient | None = None
+
+
+def _get_keygen_client() -> KeygenClient:
+    global _keygen_client
+    if _keygen_client is None:
+        _keygen_client = KeygenClient()
+    return _keygen_client
 
 
 @asynccontextmanager
@@ -20,13 +31,13 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     logger.info("app_starting", env=settings.app_env)
 
-    # 启动定时任务
     start_scheduler()
 
     yield
 
-    # 关闭
     shutdown_scheduler()
+    if _keygen_client:
+        await _keygen_client.close()
     await engine.dispose()
     logger.info("app_shutdown")
 
@@ -50,7 +61,7 @@ async def health():
 
 @app.get("/health/database")
 async def health_database():
-    """数据库健康检查。"""
+    """数据库健康检查，异常时返回503。"""
     try:
         from sqlalchemy import text
 
@@ -58,18 +69,21 @@ async def health_database():
             await conn.execute(text("SELECT 1"))
         return {"status": "ok", "database": "connected"}
     except Exception as exc:
-        return {"status": "error", "database": str(exc)}
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "database": str(exc)},
+        )
 
 
 @app.get("/health/keygen")
 async def health_keygen():
-    """Keygen 连接健康检查。"""
+    """Keygen 连接健康检查，异常时返回503。"""
     try:
-        from app.services.keygen import KeygenClient
-
-        client = KeygenClient()
-        # 通过验证一个不存在的 key 来探测 API 可达性
+        client = _get_keygen_client()
         await client.validate_license("0000-0000-0000-0000")
         return {"status": "ok", "keygen": "reachable"}
     except Exception as exc:
-        return {"status": "error", "keygen": str(exc)}
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "keygen": str(exc)},
+        )

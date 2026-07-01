@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Optional
 
 import aiosmtplib
+import httpx
 
 from app.config import Settings, get_settings
 from app.utils.logger import get_logger
@@ -26,7 +27,6 @@ class AlertLevel(str, Enum):
 class AlertService:
     """告警服务：支持邮件和短信告警。"""
 
-    # 告警阈值配置
     CONSECUTIVE_FAILURES_THRESHOLD = 5
 
     def __init__(
@@ -36,7 +36,46 @@ class AlertService:
     ) -> None:
         self.settings = settings or get_settings()
         self.sms_client = sms_client or SmsClient(self.settings)
-        self._failure_count = 0  # 简单内存计数，生产环境用 Redis
+        self._failure_count = 0
+        self._smtp: Optional[aiosmtplib.SMTP] = None
+        self._http_client: Optional[httpx.AsyncClient] = None
+
+    async def _get_smtp(self) -> aiosmtplib.SMTP:
+        if self._smtp is None or not self._smtp.is_connected:
+            smtp_host = self.settings.smtp_host
+            smtp_user = self.settings.smtp_user
+            smtp_pass = self.settings.smtp_pass
+            if smtp_host is None or smtp_user is None or smtp_pass is None:
+                raise RuntimeError("SMTP 配置不完整")
+
+            smtp = aiosmtplib.SMTP(
+                hostname=smtp_host,
+                port=self.settings.smtp_port,
+                start_tls=True,
+            )
+            await smtp.connect()
+            await smtp.login(smtp_user, smtp_pass)
+            self._smtp = smtp
+        return self._smtp
+
+    async def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=30.0,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+        return self._http_client
+
+    async def close(self) -> None:
+        if self._smtp is not None:
+            try:
+                if self._smtp.is_connected:
+                    await self._smtp.quit()
+            except Exception:
+                pass
+            self._smtp = None
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
 
     async def send_alert(
         self,
@@ -58,16 +97,17 @@ class AlertService:
 
     async def _send_alert_email(self, title: str, message: str) -> bool:
         """发送邮件告警。"""
-        smtp_host = self.settings.smtp_host
-        smtp_user = self.settings.smtp_user
-        smtp_pass = self.settings.smtp_pass
         smtp_from = self.settings.smtp_from
         recipients = self.settings.alert_email_recipient_list
-        if not all([smtp_host, smtp_user, smtp_pass, smtp_from]) or not recipients:
+        if (
+            self.settings.smtp_host is None
+            or self.settings.smtp_user is None
+            or self.settings.smtp_pass is None
+            or smtp_from is None
+            or not recipients
+        ):
             logger.warning("alert_email_not_configured")
             return False
-
-        assert smtp_host and smtp_user and smtp_pass and smtp_from
 
         try:
             email_msg = MIMEText(message, "plain", "utf-8")
@@ -75,19 +115,14 @@ class AlertService:
             email_msg["To"] = ", ".join(recipients)
             email_msg["Subject"] = f"[自动发码系统] {title}"
 
-            await aiosmtplib.send(
-                email_msg,
-                hostname=smtp_host,
-                port=self.settings.smtp_port,
-                username=smtp_user,
-                password=smtp_pass,
-                start_tls=True,
-            )
+            smtp = await self._get_smtp()
+            await smtp.send_message(email_msg)
 
             logger.info("alert_email_sent", title=title, recipients=recipients)
             return True
         except Exception as exc:
             logger.error("alert_email_failed", error=str(exc))
+            self._smtp = None
             return False
 
     async def _send_alert_sms(self, message: str) -> bool:

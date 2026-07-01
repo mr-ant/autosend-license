@@ -7,6 +7,7 @@ import pytest
 import pytest_asyncio
 
 from app.models import Order, OrderStatus, PolicyMapping
+from app.services.keygen import ONE_YEAR_SECONDS
 from app.services.order import OrderProcessingError, OrderService
 
 
@@ -16,8 +17,8 @@ def paid_order_data():
         "platform": "taobao",
         "order_id": "T001",
         "buyer_nick": "user1",
-        "buyer_phone": "13800138000",
-        "buyer_email": "user1@example.com",
+        "buyer_phone": "138******00",
+        "buyer_email": "u***@***********",
         "product_sku": "sku_pro_1year",
         "product_name": "专业版-1年",
         "amount": 29.90,
@@ -117,14 +118,14 @@ class TestOrderServiceProcessPaidOrder:
         result = await service.process_paid_order(order)
 
         assert result["license_key"] == "ABCD-1234-EFGH-5678"
-        keygen_mock.extend_license.assert_called_once_with("lic_old")
+        keygen_mock.extend_license.assert_called_once_with("lic_old", ONE_YEAR_SECONDS)
         keygen_mock.create_license.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_upgrade_different_sku(
         self, db, settings, paid_order_data, enterprise_policy
     ):
-        """提供不同 SKU 旧 License 时升级/降级：删除旧 License，创建新 License。"""
+        """提供不同 SKU 旧 License 时升级/降级：吊销旧 License，创建新 License。"""
         paid_order_data["product_sku"] = "sku_enterprise_1year"
         paid_order_data["buyer_message"] = "升级：ABCD-1234-EFGH-5678"
 
@@ -136,7 +137,7 @@ class TestOrderServiceProcessPaidOrder:
                 "key": "ABCD-1234-EFGH-5678",
             },
         }
-        keygen_mock.delete_license.return_value = True
+        keygen_mock.suspend_license.return_value = {"id": "lic_old"}
         keygen_mock.create_license.return_value = {
             "id": "lic_new",
             "attributes": {
@@ -154,8 +155,9 @@ class TestOrderServiceProcessPaidOrder:
         result = await service.process_paid_order(order)
 
         assert result["license_key"] == "EFGH-5678-ABCD-1234"
-        keygen_mock.delete_license.assert_called_once_with("lic_old")
+        keygen_mock.suspend_license.assert_called_once()
         keygen_mock.create_license.assert_called_once()
+        keygen_mock.delete_license.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_extend_via_historical_order(
@@ -166,6 +168,8 @@ class TestOrderServiceProcessPaidOrder:
             platform="taobao",
             order_id="OLD001",
             buyer_nick="user1",
+            buyer_email="u***@***********",
+            buyer_phone="138******00",
             product_sku="sku_pro_1year",
             status=OrderStatus.COMPLETED.value,
             license_id="lic_historical",
@@ -193,7 +197,9 @@ class TestOrderServiceProcessPaidOrder:
         result = await service.process_paid_order(order)
 
         assert result["license_key"] == "HIST-ORIC-ALKE-Y123"
-        keygen_mock.extend_license.assert_called_once_with("lic_historical")
+        keygen_mock.extend_license.assert_called_once_with(
+            "lic_historical", ONE_YEAR_SECONDS
+        )
 
     @pytest.mark.asyncio
     async def test_policy_not_found(self, db, settings, paid_order_data):
@@ -268,4 +274,30 @@ class TestOrderServiceProcessRefund:
         result = await service.process_refund(order)
 
         assert result["status"] == "no_license_to_revoke"
+        keygen_mock.update_license_expiry.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_refund_idempotent(self, db, settings):
+        """已退款订单再次退款直接返回 already_refunded。"""
+        order = Order(
+            platform="taobao",
+            order_id="T001",
+            buyer_nick="user1",
+            product_sku="sku_pro_1year",
+            status=OrderStatus.REFUNDED.value,
+            license_id="lic_123",
+            license_key="ABCD-1234-EFGH-5678",
+        )
+        db.add(order)
+        await db.commit()
+
+        keygen_mock = AsyncMock()
+        notifier_mock = AsyncMock()
+
+        service = OrderService(
+            db, settings=settings, keygen=keygen_mock, notifier=notifier_mock
+        )
+        result = await service.process_refund(order)
+
+        assert result["status"] == "already_refunded"
         keygen_mock.update_license_expiry.assert_not_called()

@@ -1,5 +1,6 @@
 """定时轮询补漏任务。"""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -16,8 +17,8 @@ logger = get_logger(__name__)
 
 scheduler = AsyncIOScheduler()
 
-# 已完成订单退款检测窗口（30 天）
 REFUND_POLL_WINDOW_DAYS = 30
+POLL_ORDER_INTERVAL_SECONDS = 2
 
 
 async def poll_unprocessed_orders() -> None:
@@ -27,7 +28,6 @@ async def poll_unprocessed_orders() -> None:
     cutoff = now - timedelta(minutes=5)
 
     async with AsyncSessionLocal() as db:
-        # 1. 处理未完成的订单（补漏）
         result = await db.execute(
             select(Order).where(
                 Order.status.in_(
@@ -39,7 +39,6 @@ async def poll_unprocessed_orders() -> None:
         )
         unprocessed_orders = result.scalars().all()
 
-        # 2. 检测近期已完成订单是否发生退款
         refund_window_start = now - timedelta(days=REFUND_POLL_WINDOW_DAYS)
         result = await db.execute(
             select(Order).where(
@@ -92,6 +91,8 @@ async def poll_unprocessed_orders() -> None:
                     order_id=order.id,
                     error=str(exc),
                 )
+
+            await asyncio.sleep(POLL_ORDER_INTERVAL_SECONDS)
 
 
 def start_scheduler() -> None:

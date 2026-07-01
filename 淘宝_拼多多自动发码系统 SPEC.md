@@ -12,9 +12,9 @@
 
 - 实时处理订单（< 10 秒）
 - 不丢失任何订单（100% 覆盖）
-- 仅售专业版、机构版，有效期均为 1 年
+- 仅售专业版、机构版，有效期根据 Keygen Policy 配置的 duration 确定
 - 支持续期（同 SKU 延长有效期）
-- 支持升级/降级（撤销旧 License，发放新 License）
+- 支持升级/降级（挂起旧 License，发放新 License）
 - 退款后 License 宽限期 1 个月
 - 完整的审计日志
 - 故障自动恢复
@@ -38,12 +38,12 @@
 │   淘宝/拼多多   │     │   自动发码服务   │     │   Keygen API    │
 │   (订单平台)    │────▶│   (Python)      │────▶│   (授权管理)    │
 └─────────────────┘     └─────────────────┘     └─────────────────┘
-                              │                         │
-                              ▼                         ▼
-                        ┌─────────────────┐     ┌─────────────────┐
-                        │   PostgreSQL    │     │   MinIO         │
-                        │   (订单记录)    │     │   (软件分发)    │
-                        └─────────────────┘     └─────────────────┘
+                              │
+                              ▼
+                        ┌─────────────────┐
+                        │   PostgreSQL    │
+                        │   (订单记录)    │
+                        └─────────────────┘
 ```
 
 ### 2.2 数据流
@@ -58,8 +58,8 @@
 **轮询路径（补漏）**：
 
 ```
-定时任务（每5分钟）→ 查询未处理/退款订单 →
-处理 License 续期/撤销/创建 → 发送通知 → 记录日志
+定时任务（每5分钟）→ 查询未处理订单 + 近30天已完成订单（检查退款）→
+处理 License 续期/挂起/创建 → 发送通知 → 记录日志
 ```
 
 ---
@@ -102,7 +102,7 @@ CREATE TABLE policy_mapping (
     product_sku VARCHAR(50) NOT NULL,
     policy_id VARCHAR(50) NOT NULL,         -- Keygen Policy ID
     policy_name VARCHAR(100),
-    duration INTEGER,                       -- 授权时长（秒），固定 365 天
+    duration INTEGER,                       -- 授权时长（秒），从 Keygen Policy 读取
     max_machines INTEGER,                   -- 默认最大设备数
     created_at TIMESTAMP DEFAULT NOW(),
     UNIQUE(platform, product_sku)
@@ -167,6 +167,12 @@ CREATE TABLE operation_logs (
 
 ### 4.2 内部 API
 
+**POST /api/auth/login**
+
+- 管理员登录，获取 JWT Token
+- 请求体：`{"username": "admin", "password": "xxx"}`
+- 响应：`{"access_token": "<jwt>", "token_type": "bearer"}`
+
 **GET /api/orders**
 
 - 查询订单列表
@@ -229,11 +235,11 @@ async def handle_webhook(request):
     if old_license_key:
         old_license = validate_license_key(old_license_key)
         if old_license and is_same_sku(old_license, order.product_sku):
-            # 续期：延长现有 License 有效期
+            # 续期：延长现有 License 有效期（时长根据 policy.duration 配置）
             license = extend_license(old_license, policy)
         else:
-            # 升级/降级：删除旧 License，创建新 License
-            revoke_old_license(old_license)
+            # 升级/降级：挂起旧 License（设置 suspended=true），创建新 License
+            suspend_old_license(old_license)
             license = create_keygen_license(policy, order)
     else:
         # 尝试通过买家身份匹配历史 License
@@ -281,20 +287,25 @@ async def handle_refund(order):
 ```python
 async def poll_unprocessed_orders():
     # 1. 查询未处理订单（创建时间 > 5分钟前）
-    orders = get_unprocessed_orders(minutes_ago=5)
+    unprocessed_orders = get_unprocessed_orders(minutes_ago=5)
+
+    # 2. 查询近30天已完成订单，检查退款状态
+    completed_orders = get_completed_orders(days_ago=30)
+
+    orders = unprocessed_orders + completed_orders
 
     for order in orders:
-        # 2. 检查重试次数
-        if order.retry_count >= 3:
+        # 3. 检查重试次数（仅未处理订单）
+        if order.status in ("pending", "processing") and order.retry_count >= 3:
             mark_order_failed(order, "Max retries exceeded")
             continue
 
-        # 3. 轮询平台订单状态
+        # 4. 轮询平台订单状态
         platform_status = query_platform_order_status(order)
 
         if platform_status == "refunded":
             await handle_refund(order)
-        elif platform_status == "paid":
+        elif platform_status == "paid" and order.status != "completed":
             await process_paid_order(order)
         else:
             continue
@@ -304,130 +315,157 @@ async def poll_unprocessed_orders():
 
 ## 6. Keygen API 集成
 
+Keygen CE 自托管 API 约定：
+- 基础路径：`{host}/api/v1/accounts/{account_id}`
+- 认证：`Authorization: Bearer {keygen_token}`
+- 内容类型：`application/vnd.api+json`
+- 使用 httpx 异步客户端
+
 ### 6.1 创建 License
 
 ```python
-def create_keygen_license(policy, order):
-    expiry = datetime.utcnow() + timedelta(seconds=policy["duration"])
-    response = requests.post(
-        f"{KEYGEN_API_URL}/v1/licenses",
-        headers={
-            "Authorization": f"Bearer {KEYGEN_TOKEN}",
-            "Content-Type": "application/vnd.api+json",
-            "Host": urlparse(KEYGEN_API_URL).netloc
-        },
-        json={
-            "data": {
-                "type": "licenses",
-                "attributes": {
-                    "name": f"{order.platform}订单 #{order.order_id}",
-                    "expiry": expiry.isoformat(),
-                    "metadata": {
-                        "order_id": order.order_id,
-                        "buyer_nick": order.buyer_nick,
-                        "platform": order.platform,
-                        "product_sku": order.product_sku,
-                        "max_machines": policy["max_machines"]
-                    }
-                },
-                "relationships": {
-                    "policy": {
-                        "data": {"type": "policies", "id": policy["policy_id"]}
+async def create_keygen_license(policy, order):
+    expiry = datetime.now(timezone.utc) + timedelta(seconds=policy["duration"])
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            f"{KEYGEN_API_URL}/api/v1/accounts/{KEYGEN_ACCOUNT_ID}/licenses",
+            headers={
+                "Authorization": f"Bearer {KEYGEN_TOKEN}",
+                "Content-Type": "application/vnd.api+json",
+                "Accept": "application/vnd.api+json",
+            },
+            json={
+                "data": {
+                    "type": "licenses",
+                    "attributes": {
+                        "name": f"{order.platform}订单 #{order.order_id}",
+                        "expiry": expiry.isoformat(),
+                        "metadata": {
+                            "order_id": order.order_id,
+                            "buyer_nick": order.buyer_nick,
+                            "platform": order.platform,
+                            "product_sku": order.product_sku,
+                            "max_machines": policy["max_machines"]
+                        }
+                    },
+                    "relationships": {
+                        "policy": {
+                            "data": {"type": "policies", "id": policy["policy_id"]}
+                        }
                     }
                 }
             }
-        }
-    )
+        )
     return response.json()["data"]
 ```
 
 ### 6.2 续期 License
 
 ```python
-def extend_license(license, policy):
-    # 在现有 expiry 基础上延长 1 年
-    current_expiry = parse_datetime(license["attributes"]["expiry"])
-    new_expiry = current_expiry + timedelta(seconds=policy["duration"])
+async def extend_license(license, policy):
+    # 在现有 expiry 基础上延长 policy.duration 配置的时长
+    async with httpx.AsyncClient() as client:
+        get_resp = await client.get(
+            f"{KEYGEN_API_URL}/api/v1/accounts/{KEYGEN_ACCOUNT_ID}/licenses/{license['id']}",
+            headers={"Authorization": f"Bearer {KEYGEN_TOKEN}"}
+        )
+        current_expiry_str = get_resp.json()["data"]["attributes"].get("expiry")
+        current_expiry = datetime.fromisoformat(current_expiry_str) if current_expiry_str else datetime.now(timezone.utc)
+        new_expiry = current_expiry + timedelta(seconds=policy["duration"])
 
-    response = requests.patch(
-        f"{KEYGEN_API_URL}/v1/licenses/{license['id']}",
-        headers={
-            "Authorization": f"Bearer {KEYGEN_TOKEN}",
-            "Content-Type": "application/vnd.api+json",
-            "Host": urlparse(KEYGEN_API_URL).netloc
-        },
-        json={
-            "data": {
-                "type": "licenses",
-                "id": license["id"],
-                "attributes": {
-                    "expiry": new_expiry.isoformat()
+        response = await client.patch(
+            f"{KEYGEN_API_URL}/api/v1/accounts/{KEYGEN_ACCOUNT_ID}/licenses/{license['id']}",
+            headers={
+                "Authorization": f"Bearer {KEYGEN_TOKEN}",
+                "Content-Type": "application/vnd.api+json",
+            },
+            json={
+                "data": {
+                    "type": "licenses",
+                    "id": license["id"],
+                    "attributes": {
+                        "expiry": new_expiry.isoformat()
+                    }
                 }
             }
-        }
-    )
+        )
     return response.json()["data"]
 ```
 
-### 6.3 撤销（删除）License
+### 6.3 挂起 License（升级/降级）
 
-升级/降级时物理删除旧 License：
+升级/降级时挂起旧 License（设置 suspended=true），保留审计记录而非物理删除：
 
 ```python
-def revoke_old_license(license):
-    response = requests.delete(
-        f"{KEYGEN_API_URL}/v1/licenses/{license['id']}",
-        headers={
-            "Authorization": f"Bearer {KEYGEN_TOKEN}",
-            "Content-Type": "application/vnd.api+json",
-            "Host": urlparse(KEYGEN_API_URL).netloc
-        }
-    )
-    return response.status_code == 204
+async def suspend_old_license(license, reason="upgraded/downgraded"):
+    async with httpx.AsyncClient() as client:
+        response = await client.patch(
+            f"{KEYGEN_API_URL}/api/v1/accounts/{KEYGEN_ACCOUNT_ID}/licenses/{license['id']}",
+            headers={
+                "Authorization": f"Bearer {KEYGEN_TOKEN}",
+                "Content-Type": "application/vnd.api+json",
+            },
+            json={
+                "data": {
+                    "type": "licenses",
+                    "id": license["id"],
+                    "attributes": {
+                        "suspended": True,
+                        "metadata": {
+                            "revoked_reason": reason,
+                            "revoked_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    }
+                }
+            }
+        )
+    return response.status_code == 200
 ```
 
 ### 6.4 更新 License 有效期（退款宽限）
 
 ```python
-def update_license_expiry(license_id, new_expiry):
-    response = requests.patch(
-        f"{KEYGEN_API_URL}/v1/licenses/{license_id}",
-        headers={
-            "Authorization": f"Bearer {KEYGEN_TOKEN}",
-            "Content-Type": "application/vnd.api+json",
-            "Host": urlparse(KEYGEN_API_URL).netloc
-        },
-        json={
-            "data": {
-                "type": "licenses",
-                "id": license_id,
-                "attributes": {
-                    "expiry": new_expiry.isoformat()
+async def update_license_expiry(license_id, new_expiry):
+    async with httpx.AsyncClient() as client:
+        response = await client.patch(
+            f"{KEYGEN_API_URL}/api/v1/accounts/{KEYGEN_ACCOUNT_ID}/licenses/{license_id}",
+            headers={
+                "Authorization": f"Bearer {KEYGEN_TOKEN}",
+                "Content-Type": "application/vnd.api+json",
+            },
+            json={
+                "data": {
+                    "type": "licenses",
+                    "id": license_id,
+                    "attributes": {
+                        "expiry": new_expiry.isoformat()
+                    }
                 }
             }
-        }
-    )
+        )
     return response.json()["data"]
 ```
 
 ### 6.5 验证 License
 
 ```python
-def validate_license(license_key):
-    response = requests.post(
-        f"{KEYGEN_API_URL}/v1/licenses/actions/validate-key",
-        headers={
-            "Content-Type": "application/vnd.api+json",
-            "Host": urlparse(KEYGEN_API_URL).netloc
-        },
-        json={
-            "meta": {
-                "key": license_key,
-                "scope": {"product": KEYGEN_PRODUCT_ID}
+async def validate_license(license_key):
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            f"{KEYGEN_API_URL}/api/v1/accounts/{KEYGEN_ACCOUNT_ID}/licenses/actions/validate-key",
+            headers={
+                "Content-Type": "application/vnd.api+json",
+                "Accept": "application/vnd.api+json",
+            },
+            json={
+                "meta": {
+                    "key": license_key,
+                    "scope": {"product": KEYGEN_PRODUCT_ID}
+                }
             }
-        }
-    )
-    return response.json()["meta"]
+        )
+    meta = response.json().get("meta", {})
+    return meta.get("license") if meta.get("valid") else None
 ```
 
 ---
@@ -519,18 +557,54 @@ def send_email(order, license):
 
 ### 9.1 Webhook 签名验证
 
+**淘宝 TOP 标准 MD5 签名**：
+
 ```python
+import hashlib
+
 def verify_taobao_signature(request):
     sign = request.headers.get("X-Taobao-Sign")
-    timestamp = request.headers.get("X-Taobao-Timestamp")
+    params = parse_request_params(request)
 
-    expected_sign = hmac.new(
-        TAOBAO_APP_SECRET.encode(),
-        f"{timestamp}{request.body}".encode(),
+    # 1. 剔除 sign 与空值参数
+    filtered = {k: v for k, v in params.items() if k != "sign" and v is not None and str(v) != ""}
+    # 2. 按参数名 ASCII 升序排序
+    sorted_items = sorted(filtered.items(), key=lambda x: x[0])
+    # 3. 拼接 key+value
+    qs = "".join(f"{k}{v}" for k, v in sorted_items)
+    # 4. md5(secret + 拼接串 + secret)，转大写
+    expected = hashlib.md5(
+        f"{TAOBAO_APP_SECRET}{qs}{TAOBAO_APP_SECRET}".encode("utf-8")
+    ).hexdigest().upper()
+
+    return hmac.compare_digest(sign, expected)
+```
+
+**拼多多 HMAC-SHA256 签名**：
+
+```python
+import hashlib
+import hmac
+from urllib.parse import urlencode, quote
+
+def verify_pinduoduo_signature(request):
+    sign = request.headers.get("X-Pdd-Sign")
+    payload = json.loads(request.body)
+
+    # 1. 排除 sign 字段
+    filtered = {k: v for k, v in payload.items() if k != "sign"}
+    # 2. 按 key 字典序排序
+    sorted_items = sorted(filtered.items(), key=lambda x: x[0])
+    # 3. RFC3986 URL 编码拼接为 key=value&key=value
+    qs = urlencode(sorted_items, quote_via=quote)
+    # 4. HMAC-SHA256(callback_secret, 拼接串)， lowercase hex
+    expected = hmac.new(
+        PINDUODUO_CALLBACK_SECRET.encode("utf-8"),
+        qs.encode("utf-8"),
         hashlib.sha256
     ).hexdigest()
 
-    return hmac.compare_digest(sign, expected_sign)
+    return hmac.compare_digest(sign, expected)
 ```
 
 ### 9.2 数据加密
@@ -558,26 +632,35 @@ def verify_taobao_signature(request):
 │   ├── main.py              # FastAPI 应用
 │   ├── config.py            # 配置管理
 │   ├── models.py            # 数据模型
+│   ├── database.py          # 数据库连接
 │   ├── api/
 │   │   ├── webhook.py       # Webhook 端点
-│   │   └── admin.py         # 管理 API
+│   │   └── admin.py         # 管理 API（含登录认证）
 │   ├── services/
-│   │   ├── keygen.py        # Keygen API 集成
-│   │   ├── taobao.py        # 淘宝 API
-│   │   ├── pinduoduo.py     # 拼多多 API
+│   │   ├── keygen.py        # Keygen API 异步客户端
+│   │   ├── taobao.py        # 淘宝 Webhook 解析
+│   │   ├── taobao_api.py    # 淘宝开放平台 API
+│   │   ├── pinduoduo.py     # 拼多多 Webhook 解析
+│   │   ├── pinduoduo_api.py # 拼多多开放平台 API
+│   │   ├── platform.py      # 平台订单状态查询
+│   │   ├── token_store.py   # Token 持久化存储
 │   │   ├── notification.py  # 消息发送
 │   │   └── order.py         # 订单处理逻辑
 │   ├── tasks/
 │   │   └── scheduler.py     # 定时任务
 │   └── utils/
-│       ├── signature.py     # 签名验证
+│       ├── signature.py     # 签名验证导出
+│       ├── security.py      # 安全工具
+│       ├── sms.py           # 短信发送
+│       ├── alerting.py      # 告警服务
 │       └── logger.py        # 日志工具
 ├── migrations/              # 数据库迁移
+├── scripts/seed_policies.py # SKU 策略初始化
 ├── tests/                   # 测试
 ├── docker-compose.yml       # Docker 部署
 ├── .env                     # 环境变量
 ├── .env.example             # 环境变量模板
-├── requirements.txt         # Python 依赖
+├── pyproject.toml           # 项目配置
 └── README.md
 ```
 
@@ -586,6 +669,7 @@ def verify_taobao_signature(request):
 ```bash
 # Keygen
 KEYGEN_API_URL=https://api.update.ttmeow.com
+KEYGEN_ACCOUNT_ID=your_account_id_here
 KEYGEN_TOKEN=***
 KEYGEN_PRODUCT_ID=myapp-pro
 
@@ -602,8 +686,10 @@ SKU_ENTERPRISE_1Y=sku_enterprise_1year
 # 淘宝/拼多多 API
 TAOBAO_APP_KEY=***
 TAOBAO_APP_SECRET=***
+TAOBAO_CALLBACK_SECRET=***
 PINDUODUO_CLIENT_ID=***
 PINDUODUO_CLIENT_SECRET=***
+PINDUODUO_CALLBACK_SECRET=***
 
 # 阿里云短信
 ALIYUN_ACCESS_KEY_ID=***
@@ -618,6 +704,8 @@ SMTP_PASS=xxx
 
 # 管理 API JWT
 ADMIN_JWT_SECRET=***
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=change_me
 ```
 
 ### 10.3 systemd 服务
@@ -814,5 +902,3 @@ sudo systemctl status keygen-taobao
 ### D. 示例代码
 
 [https://github.com/your-repo/keygen-taobao](https://github.com/your-repo/keygen-taobao)
-
-> (注：内容由 AI 生成，请谨慎参考）

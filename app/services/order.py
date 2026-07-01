@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
@@ -84,7 +84,11 @@ class OrderService:
 
     async def process_paid_order(self, order: Order) -> dict[str, Any]:
         """处理已付款订单：创建/续期/升级 License。"""
+        if order.status == OrderStatus.COMPLETED.value:
+            return {"status": "already_completed", "license_key": order.license_key}
+
         order.status = OrderStatus.PROCESSING.value
+        order.error_message = None
         await self.db.commit()
 
         try:
@@ -105,16 +109,25 @@ class OrderService:
             order.license_key = license_data["attributes"]["key"]
             order.status = OrderStatus.COMPLETED.value
             order.processed_at = datetime.now(timezone.utc)
-            await self.db.commit()
 
-            # 发送通知
-            expiry = license_data["attributes"].get("expiry", "")
-            license_info = LicenseInfo(key=order.license_key, expiry=str(expiry))
-            await self.notifier.send_license(order, license_info)
-
+            # 记录日志（在同一事务中）
             await self._log_action(
                 order.id, "license_issued", True, response_data=license_data
             )
+            await self.db.commit()
+
+            # 发送通知（事务提交后发送，失败仅记录日志不回滚订单）
+            expiry = license_data["attributes"].get("expiry", "")
+            license_info = LicenseInfo(key=order.license_key, expiry=str(expiry))
+            try:
+                await self.notifier.send_license(order, license_info)
+            except Exception as notify_exc:
+                logger.warning(
+                    "license_notify_failed_after_commit",
+                    order_id=order.id,
+                    error=str(notify_exc),
+                )
+
             await self.alerting.on_order_success()
 
             return {"status": "success", "license_key": order.license_key}
@@ -123,10 +136,10 @@ class OrderService:
             order.status = OrderStatus.FAILED.value
             order.error_message = str(exc)
             order.retry_count += 1
-            await self.db.commit()
             await self._log_action(
                 order.id, "license_issued", False, error_message=str(exc)
             )
+            await self.db.commit()
             await self.alerting.on_order_failed()
             raise OrderProcessingError(str(exc)) from exc
 
@@ -135,13 +148,15 @@ class OrderService:
         if not order.license_id:
             return {"status": "no_license_to_revoke"}
 
+        if order.status == OrderStatus.REFUNDED.value:
+            return {"status": "already_refunded"}
+
         try:
             grace_period_end = datetime.now(timezone.utc) + timedelta(days=30)
             await self.keygen.update_license_expiry(order.license_id, grace_period_end)
 
             order.status = OrderStatus.REFUNDED.value
             order.refund_processed_at = datetime.now(timezone.utc)
-            await self.db.commit()
 
             await self._log_action(
                 order.id,
@@ -149,6 +164,7 @@ class OrderService:
                 True,
                 response_data={"grace_period_end": grace_period_end.isoformat()},
             )
+            await self.db.commit()
 
             return {
                 "status": "refund_processed",
@@ -157,10 +173,10 @@ class OrderService:
 
         except Exception as exc:
             order.retry_count += 1
-            await self.db.commit()
             await self._log_action(
                 order.id, "refund_processed", False, error_message=str(exc)
             )
+            await self.db.commit()
             await self.alerting.on_order_failed()
             raise OrderProcessingError(str(exc)) from exc
 
@@ -193,12 +209,12 @@ class OrderService:
         )
 
         if old_sku == order.product_sku:
-            # 同 SKU：续期
             order.old_license_key = old_license_key
-            return await self.keygen.extend_license(old_license["id"])
+            return await self.keygen.extend_license(old_license["id"], policy.duration)
 
-        # 不同 SKU：升级/降级，删除旧 License，创建新 License
-        await self.keygen.delete_license(old_license["id"])
+        await self.keygen.suspend_license(
+            old_license["id"], reason=f"upgraded_to_order_{order.order_id}"
+        )
         order.old_license_key = old_license_key
         await self._log_action(
             order.id,
@@ -207,51 +223,63 @@ class OrderService:
             request_data={"old_license_id": old_license["id"]},
         )
         return await self.keygen.create_license(
-            policy.policy_id, order, policy.max_machines
+            policy.policy_id, order, policy.max_machines, policy.duration
         )
 
     async def _handle_without_provided_license(
         self, order: Order, policy: PolicyMapping
     ) -> dict[str, Any]:
         """用户未提供旧 License Key 时的处理逻辑。"""
-        # 尝试通过买家身份匹配历史订单中的同 SKU License
         old_order = await self._find_historical_order(order)
         if old_order and old_order.license_id:
-            return await self.keygen.extend_license(old_order.license_id)
+            return await self.keygen.extend_license(
+                old_order.license_id, policy.duration
+            )
 
-        # 未找到则创建新 License
         return await self.keygen.create_license(
-            policy.policy_id, order, policy.max_machines
+            policy.policy_id, order, policy.max_machines, policy.duration
         )
 
     async def _find_historical_order(self, order: Order) -> Optional[Order]:
-        """查找同一买家、同一 SKU 的历史已完成订单。"""
-        if not order.buyer_nick and not order.buyer_phone and not order.buyer_email:
-            return None
+        """查找同一买家的历史已完成订单（用于自动续期）。
 
-        query = select(Order).where(
+        匹配策略（强标识符任一匹配即可，避免错发）：
+        - 优先使用强标识符：buyer_open_uid > buyer_email > buyer_phone
+        - 强标识符任一匹配即可（同平台+同SKU）
+        - 若所有强标识符均不存在，才使用 buyer_nick 匹配
+        """
+        base_where = [
             Order.platform == order.platform,
             Order.product_sku == order.product_sku,
             Order.status == OrderStatus.COMPLETED.value,
             Order.license_id.isnot(None),
-        )
+        ]
+        if order.id:
+            base_where.append(Order.id != order.id)
 
-        conditions = []
-        if order.buyer_nick:
-            conditions.append(Order.buyer_nick == order.buyer_nick)
-        if order.buyer_phone:
-            conditions.append(Order.buyer_phone == order.buyer_phone)
+        strong_conditions = []
+        if order.buyer_open_uid:
+            strong_conditions.append(Order.buyer_open_uid == order.buyer_open_uid)
         if order.buyer_email:
-            conditions.append(Order.buyer_email == order.buyer_email)
+            strong_conditions.append(Order.buyer_email == order.buyer_email)
+        if order.buyer_phone:
+            strong_conditions.append(Order.buyer_phone == order.buyer_phone)
 
-        # 任一条件匹配即可
-        from sqlalchemy import or_
+        if strong_conditions:
+            query = select(Order).where(*base_where, or_(*strong_conditions))
+            query = query.order_by(Order.created_at.desc())
+            result = await self.db.execute(query)
+            return result.scalar_one_or_none()
 
-        query = query.where(or_(*conditions))
+        if order.buyer_nick:
+            query = select(Order).where(
+                *base_where, Order.buyer_nick == order.buyer_nick
+            )
+            query = query.order_by(Order.created_at.desc())
+            result = await self.db.execute(query)
+            return result.scalar_one_or_none()
 
-        query = query.order_by(Order.created_at.desc())
-        result = await self.db.execute(query)
-        return result.scalar_one_or_none()
+        return None
 
     async def _log_action(
         self,
@@ -262,7 +290,7 @@ class OrderService:
         response_data: Optional[dict] = None,
         error_message: Optional[str] = None,
     ) -> None:
-        """记录操作日志。"""
+        """记录操作日志（不自动commit，由调用方控制事务）。"""
         log = OperationLog(
             order_id=order_id,
             action=action,
@@ -272,4 +300,3 @@ class OrderService:
             error_message=error_message,
         )
         self.db.add(log)
-        await self.db.commit()

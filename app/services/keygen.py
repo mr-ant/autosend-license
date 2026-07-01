@@ -28,7 +28,6 @@ class KeygenClient:
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
         self.base_url = self.settings.keygen_api_url.rstrip("/")
-        # 兼容用户已在 KEYGEN_API_URL 中填写 /api/v1 结尾的场景
         if self.base_url.endswith("/api/v1"):
             api_root = self.base_url
         else:
@@ -46,16 +45,49 @@ class KeygenClient:
             "Accept": "application/vnd.api+json",
             "Host": self.host,
         }
+        self._client: Optional[httpx.AsyncClient] = None
+        self._anon_client: Optional[httpx.AsyncClient] = None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        """获取或创建带认证的共享 httpx 客户端。"""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                headers=self.headers,
+                timeout=30.0,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+        return self._client
+
+    async def _get_anon_client(self) -> httpx.AsyncClient:
+        """获取或创建匿名共享 httpx 客户端。"""
+        if self._anon_client is None or self._anon_client.is_closed:
+            self._anon_client = httpx.AsyncClient(
+                headers=self.anon_headers,
+                timeout=30.0,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+        return self._anon_client
+
+    async def close(self) -> None:
+        """关闭客户端连接池。"""
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
+        if self._anon_client and not self._anon_client.is_closed:
+            await self._anon_client.aclose()
 
     def _url(self, path: str) -> str:
         account_id = self.settings.keygen_account_id
         return f"{self.api_root}/accounts/{account_id}{path}"
 
     async def create_license(
-        self, policy_id: str, order: Order, max_machines: int
+        self,
+        policy_id: str,
+        order: Order,
+        max_machines: int,
+        duration_seconds: int = ONE_YEAR_SECONDS,
     ) -> dict[str, Any]:
         """为订单创建新 License。"""
-        expiry = datetime.now(timezone.utc) + timedelta(seconds=ONE_YEAR_SECONDS)
+        expiry = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
         payload = {
             "data": {
                 "type": "licenses",
@@ -76,29 +108,27 @@ class KeygenClient:
             }
         }
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                self._url("/licenses"), headers=self.headers, json=payload
-            )
-            response.raise_for_status()
-            data = response.json()["data"]
-            logger.info(
-                "license_created",
-                license_id=data["id"],
-                order_id=order.id,
-                platform=order.platform,
-            )
-            return cast(dict[str, Any], data)
+        client = await self._get_client()
+        response = await client.post(self._url("/licenses"), json=payload)
+        response.raise_for_status()
+        data = response.json()["data"]
+        logger.info(
+            "license_created",
+            license_id=data["id"],
+            order_id=order.id,
+            platform=order.platform,
+        )
+        return cast(dict[str, Any], data)
 
-    async def extend_license(self, license_id: str) -> dict[str, Any]:
-        """将 License 有效期延长一年。"""
-        # 先获取当前 License 信息
-        async with httpx.AsyncClient() as client:
-            get_resp = await client.get(
-                self._url(f"/licenses/{license_id}"), headers=self.headers
-            )
-            get_resp.raise_for_status()
-            current_expiry_str = get_resp.json()["data"]["attributes"].get("expiry")
+    async def extend_license(
+        self, license_id: str, duration_seconds: int = ONE_YEAR_SECONDS
+    ) -> dict[str, Any]:
+        """将 License 有效期延长指定时长。"""
+        client = await self._get_client()
+
+        get_resp = await client.get(self._url(f"/licenses/{license_id}"))
+        get_resp.raise_for_status()
+        current_expiry_str = get_resp.json()["data"]["attributes"].get("expiry")
 
         current_expiry = (
             datetime.fromisoformat(current_expiry_str)
@@ -108,7 +138,7 @@ class KeygenClient:
         if current_expiry.tzinfo is None:
             current_expiry = current_expiry.replace(tzinfo=timezone.utc)
 
-        new_expiry = current_expiry + timedelta(seconds=ONE_YEAR_SECONDS)
+        new_expiry = current_expiry + timedelta(seconds=duration_seconds)
 
         payload = {
             "data": {
@@ -118,20 +148,49 @@ class KeygenClient:
             }
         }
 
-        async with httpx.AsyncClient() as client:
-            response = await client.patch(
-                self._url(f"/licenses/{license_id}"),
-                headers=self.headers,
-                json=payload,
-            )
-            response.raise_for_status()
-            data = response.json()["data"]
-            logger.info(
-                "license_extended",
-                license_id=license_id,
-                new_expiry=new_expiry.isoformat(),
-            )
-            return cast(dict[str, Any], data)
+        response = await client.patch(
+            self._url(f"/licenses/{license_id}"),
+            json=payload,
+        )
+        response.raise_for_status()
+        data = response.json()["data"]
+        logger.info(
+            "license_extended",
+            license_id=license_id,
+            new_expiry=new_expiry.isoformat(),
+        )
+        return cast(dict[str, Any], data)
+
+    async def suspend_license(
+        self, license_id: str, reason: str = ""
+    ) -> dict[str, Any]:
+        """吊销（挂起）License，用于升级/降级时保留审计记录。
+
+        使用 Keygen 的 suspended 状态而非物理删除，保留历史可追溯。
+        """
+        client = await self._get_client()
+        payload = {
+            "data": {
+                "type": "licenses",
+                "id": license_id,
+                "attributes": {
+                    "suspended": True,
+                    "metadata": {
+                        "revoked_reason": reason or "upgraded/downgraded",
+                        "revoked_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                },
+            }
+        }
+
+        response = await client.patch(
+            self._url(f"/licenses/{license_id}"),
+            json=payload,
+        )
+        response.raise_for_status()
+        data = response.json()["data"]
+        logger.info("license_suspended", license_id=license_id, reason=reason)
+        return cast(dict[str, Any], data)
 
     async def update_license_expiry(
         self, license_id: str, new_expiry: datetime
@@ -145,30 +204,27 @@ class KeygenClient:
             }
         }
 
-        async with httpx.AsyncClient() as client:
-            response = await client.patch(
-                self._url(f"/licenses/{license_id}"),
-                headers=self.headers,
-                json=payload,
-            )
-            response.raise_for_status()
-            data = response.json()["data"]
-            logger.info(
-                "license_expiry_updated",
-                license_id=license_id,
-                new_expiry=new_expiry.isoformat(),
-            )
-            return cast(dict[str, Any], data)
+        client = await self._get_client()
+        response = await client.patch(
+            self._url(f"/licenses/{license_id}"),
+            json=payload,
+        )
+        response.raise_for_status()
+        data = response.json()["data"]
+        logger.info(
+            "license_expiry_updated",
+            license_id=license_id,
+            new_expiry=new_expiry.isoformat(),
+        )
+        return cast(dict[str, Any], data)
 
     async def delete_license(self, license_id: str) -> bool:
-        """物理删除 License，用于升级/降级。"""
-        async with httpx.AsyncClient() as client:
-            response = await client.delete(
-                self._url(f"/licenses/{license_id}"), headers=self.headers
-            )
-            response.raise_for_status()
-            logger.info("license_deleted", license_id=license_id)
-            return response.status_code == 204
+        """物理删除 License（保留用于兼容，推荐使用 suspend_license）。"""
+        client = await self._get_client()
+        response = await client.delete(self._url(f"/licenses/{license_id}"))
+        response.raise_for_status()
+        logger.info("license_deleted", license_id=license_id)
+        return response.status_code == 204
 
     async def validate_license(self, license_key: str) -> Optional[dict[str, Any]]:
         """验证 License Key 并返回 License 数据。"""
@@ -179,25 +235,22 @@ class KeygenClient:
             }
         }
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                self._url("/licenses/actions/validate-key"),
-                headers=self.anon_headers,
-                json=payload,
-            )
-            response.raise_for_status()
-            meta = response.json().get("meta", {})
-            if meta.get("valid"):
-                return cast(Optional[dict[str, Any]], meta.get("license"))
-            return None
+        client = await self._get_anon_client()
+        response = await client.post(
+            self._url("/licenses/actions/validate-key"),
+            json=payload,
+        )
+        response.raise_for_status()
+        meta = response.json().get("meta", {})
+        if meta.get("valid"):
+            return cast(Optional[dict[str, Any]], meta.get("license"))
+        return None
 
     async def get_license(self, license_id: str) -> Optional[dict[str, Any]]:
         """根据 ID 获取 License 详情。"""
-        async with httpx.AsyncClient() as client:
-            response = await client.get(
-                self._url(f"/licenses/{license_id}"), headers=self.headers
-            )
-            if response.status_code == 404:
-                return None
-            response.raise_for_status()
-            return cast(Optional[dict[str, Any]], response.json()["data"])
+        client = await self._get_client()
+        response = await client.get(self._url(f"/licenses/{license_id}"))
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return cast(Optional[dict[str, Any]], response.json()["data"])

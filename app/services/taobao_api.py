@@ -18,6 +18,7 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 TAOBAO_GATEWAY = "https://eco.taobao.com/router/rest"
+TAOBAO_TOKEN_URL = "https://oauth.taobao.com/token"
 
 
 def _top_sign(params: dict[str, Any], app_secret: str, sign_method: str = "md5") -> str:
@@ -70,10 +71,25 @@ class TaobaoAPIClient:
         self.refresh_token = self.settings.taobao_refresh_token
         self._token_store: Optional[Any] = None
         self._tokens_loaded = False
+        self._client: Optional[httpx.AsyncClient] = None
         if db is not None:
             from app.services.token_store import TokenStore
 
             self._token_store = TokenStore(db)
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        """获取或创建共享 httpx 客户端。"""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=30.0,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+        return self._client
+
+    async def close(self) -> None:
+        """关闭客户端连接池。"""
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
 
     def _base_params(self, method: str) -> dict[str, Any]:
         return {
@@ -98,16 +114,16 @@ class TaobaoAPIClient:
         self._tokens_loaded = True
 
     async def _save_tokens(self) -> None:
-        """将当前 token 持久化到数据库。"""
+        """将当前 token 持久化到数据库（不自动commit，由调用方控制）。"""
         if self._token_store is None:
             return
         if self.access_token:
             await self._token_store.save(
-                self.PLATFORM, "access_token", self.access_token
+                self.PLATFORM, "access_token", self.access_token, autocommit=False
             )
         if self.refresh_token:
             await self._token_store.save(
-                self.PLATFORM, "refresh_token", self.refresh_token
+                self.PLATFORM, "refresh_token", self.refresh_token, autocommit=False
             )
 
     async def _call(
@@ -130,10 +146,10 @@ class TaobaoAPIClient:
 
         params["sign"] = _top_sign(params, self.settings.taobao_app_secret, "md5")
 
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(self.gateway, data=params)
-            response.raise_for_status()
-            data = response.json()
+        client = await self._get_client()
+        response = await client.post(self.gateway, data=params)
+        response.raise_for_status()
+        data = response.json()
 
         if "error_response" in data:
             err = data["error_response"]
@@ -156,10 +172,10 @@ class TaobaoAPIClient:
             "client_id": self.settings.taobao_app_key,
             "client_secret": self.settings.taobao_app_secret,
         }
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.get("https://oauth.taobao.com/token", params=params)
-            response.raise_for_status()
-            data = response.json()
+        client = await self._get_client()
+        response = await client.get(TAOBAO_TOKEN_URL, params=params)
+        response.raise_for_status()
+        data = response.json()
 
         if "error" in data:
             raise TaobaoAPIError(

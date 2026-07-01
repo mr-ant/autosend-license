@@ -43,6 +43,36 @@ class NotificationService:
             self.settings, db=db
         )
         self.sms_client = sms_client or SmsClient(self.settings)
+        self._smtp: Optional[aiosmtplib.SMTP] = None
+
+    async def _get_smtp(self) -> aiosmtplib.SMTP:
+        if self._smtp is None or not self._smtp.is_connected:
+            smtp_host = self.settings.smtp_host
+            smtp_user = self.settings.smtp_user
+            smtp_pass = self.settings.smtp_pass
+            if smtp_host is None or smtp_user is None or smtp_pass is None:
+                raise RuntimeError("SMTP 配置不完整")
+
+            smtp = aiosmtplib.SMTP(
+                hostname=smtp_host,
+                port=self.settings.smtp_port,
+                start_tls=True,
+            )
+            await smtp.connect()
+            await smtp.login(smtp_user, smtp_pass)
+            self._smtp = smtp
+        return self._smtp
+
+    async def close(self) -> None:
+        if self._smtp is not None:
+            try:
+                if self._smtp.is_connected:
+                    await self._smtp.quit()
+            except Exception:
+                pass
+            self._smtp = None
+        await self.taobao_client.close()
+        await self.pinduoduo_client.close()
 
     async def send_license(self, order: Order, license_info: LicenseInfo) -> bool:
         """发送授权码通知，默认只发送一次。"""
@@ -149,15 +179,16 @@ class NotificationService:
 
     async def _send_email(self, order: Order, message: str) -> bool:
         """发送邮件（异步 SMTP）。"""
-        smtp_host = self.settings.smtp_host
-        smtp_user = self.settings.smtp_user
-        smtp_pass = self.settings.smtp_pass
         smtp_from = self.settings.smtp_from
         buyer_email = order.buyer_email
-        if not all([smtp_host, smtp_user, smtp_pass, smtp_from, buyer_email]):
+        if (
+            self.settings.smtp_host is None
+            or self.settings.smtp_user is None
+            or self.settings.smtp_pass is None
+            or smtp_from is None
+            or buyer_email is None
+        ):
             return False
-
-        assert smtp_host and smtp_user and smtp_pass and smtp_from and buyer_email
 
         try:
             email_msg = MIMEMultipart()
@@ -166,15 +197,10 @@ class NotificationService:
             email_msg["Subject"] = "您的授权码已发放"
             email_msg.attach(MIMEText(message, "plain", "utf-8"))
 
-            await aiosmtplib.send(
-                email_msg,
-                hostname=smtp_host,
-                port=self.settings.smtp_port,
-                username=smtp_user,
-                password=smtp_pass,
-                start_tls=True,
-            )
+            smtp = await self._get_smtp()
+            await smtp.send_message(email_msg)
             return True
         except Exception as exc:
             logger.warning("smtp_email_failed", email=buyer_email, error=str(exc))
+            self._smtp = None
             return False
